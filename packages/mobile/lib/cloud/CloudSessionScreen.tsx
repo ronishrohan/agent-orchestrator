@@ -69,6 +69,9 @@ import { sharedAccessLabel } from "./shared";
 import { CloudSignIn } from "./components";
 import { CloudTerminalView } from "./CloudTerminalView";
 import { cloudErrorMessage } from "./errors";
+import { FREE_HOUR_PAUSED_BODY, FREE_HOUR_PAUSED_REASON, FREE_HOUR_USED_CODE, freeHourRunning, freeHourShortLabel } from "./plan";
+import { useCloudPlan } from "./planStore";
+import { useCloudPlanWatch } from "./useCloudPlanWatch";
 import { cloudInterfaceTransitionBackend, cloudSwitchCovers, cloudSwitchNoticeShown, cloudTerminalBusy, useCloudSwitchHandoff } from "./interfaceTransition";
 import { interfaceModeName, switchNotice, switchPhaseLabel, switchPhaseShortLabel } from "./interfaceSwitchCopy";
 import { cloudSessionNotice } from "../../../shared/cloud/session-lifecycle";
@@ -182,6 +185,29 @@ export function CloudSessionScreen({ sessionId, orgId: routeOrgId }: {
 		content: <SessionPeopleStack people={others} list={present} me={me} size={CHIP_PERSON_SIZE} interactive={false} />,
 	} : undefined, [me, others, present]);
 	const session = conversation.session ?? listed ?? null;
+	// The free first hour, for a session of the organization the phone works
+	// in (a shared one runs on its owner's plan): the minutes left in the bar
+	// while it runs, and why the session is paused once it is used.
+	const ownOrgId = !isShared && orgId && orgId === org?.id ? orgId : undefined;
+	const ownPlan = useCloudPlan(client, ownOrgId);
+	const freeHour = ownOrgId && session && !session.isTerminated ? freeHourRunning(ownPlan?.summary) : undefined;
+	const freeHourPaused = Boolean(ownOrgId && session && !session.isTerminated && (
+		session.pausedReason === FREE_HOUR_PAUSED_REASON
+		|| (conversation.wake.phase === "refused" && conversation.wake.code === FREE_HOUR_USED_CODE)
+	));
+	// The minutes only count while an agent works, so they are read again now
+	// and then rather than counted down here; a session waiting on the hour
+	// reads the plan too, so a plan chosen on the desktop wakes it.
+	const watchPlan = focused && Boolean(ownOrgId) && (Boolean(freeHour) || freeHourPaused);
+	useCloudPlanWatch(client, ownOrgId, watchPlan);
+	// The organization got a plan: the control plane resumes what the hour
+	// paused, and a wake it refused is asked again so the chat takes messages.
+	const entitledNow = ownPlan?.summary?.entitled === true;
+	const { retryWake } = conversation;
+	const wakeRefusedForHour = conversation.wake.phase === "refused" && conversation.wake.code === FREE_HOUR_USED_CODE;
+	useEffect(() => {
+		if (entitledNow && wakeRefusedForHour) retryWake();
+	}, [entitledNow, retryWake, wakeRefusedForHour]);
 	const snapshot = conversation.snapshot;
 	const startup = useCloudStartup(session, snapshot);
 	// Which message runs (the only one Stop acts on) and which the worker takes next, from the control plane's record.
@@ -560,6 +586,8 @@ export function CloudSessionScreen({ sessionId, orgId: routeOrgId }: {
 		navigation.setOptions({ gestureEnabled: !cardShowing });
 	}, [cardShowing, navigation]);
 
+	// "41 free min left", the desktop's chip beside the title, short enough for the bar.
+	const freeHourLeft = freeHour && !freeHourPaused ? freeHourShortLabel(freeHour.minutesLeft) : undefined;
 	useLayoutEffect(() => {
 		navigation.setOptions({
 			headerTitle: () => (
@@ -569,13 +597,13 @@ export function CloudSessionScreen({ sessionId, orgId: routeOrgId }: {
 					// and the dot its state (the sandbox's own steps are banners below).
 					// A shared session also says what this person may do in it, as the
 					// desktop's access tag does ("Can watch · via Platform").
-					subtitle={[standaloneAgent ? "Standalone" : project?.displayName ?? "Cloud", accessLabel].filter(Boolean).join(" · ")}
+					subtitle={[standaloneAgent ? "Standalone" : project?.displayName ?? "Cloud", accessLabel, freeHourLeft].filter(Boolean).join(" · ")}
 					harness={harness || undefined}
 					state={headerState}
 				/>
 			),
 		});
-	}, [accessLabel, harness, headerState, navigation, project?.displayName, standaloneAgent, title]);
+	}, [accessLabel, freeHourLeft, harness, headerState, navigation, project?.displayName, standaloneAgent, title]);
 	// The conversation scrolls up under a clear bar, as a local chat's does.
 	useLayoutEffect(() => {
 		if (!CLEAR_HEADER) return;
@@ -811,7 +839,7 @@ export function CloudSessionScreen({ sessionId, orgId: routeOrgId }: {
 				<InlineBanner tone="muted" icon="archive" title="This session is archived" />
 			) : sessionNotice?.kind === "archived" ? (
 				<InlineBanner tone="muted" icon="archive" title="This session is archived" body="Restore it to continue where it left off." action={busyAction === "restore" ? "Restoring…" : "Restore"} onPress={busyAction ? undefined : restore} />
-			) : sessionNotice?.kind === "wake_refused" && wake.phase === "refused" ? (
+			) : sessionNotice?.kind === "wake_refused" && wake.phase === "refused" && !(freeHourPaused && wake.code === FREE_HOUR_USED_CODE) ? (
 				// The plan refused the wake: say so and when it lifts, rather than spin.
 				<InlineBanner tone="warning" icon="timer" title="Paused: usage limit reached"
 					// A shared session runs on its owner's plan, which only they can change, as the desktop says.
@@ -819,6 +847,11 @@ export function CloudSessionScreen({ sessionId, orgId: routeOrgId }: {
 					action="Try again" onPress={conversation.retryWake} />
 			) : sessionNotice?.kind === "wake_failed" && wake.phase === "failed" ? (
 				<InlineBanner tone="danger" icon="warning" title="Couldn't wake this session" body={wake.message} action="Retry" onPress={conversation.retryWake} />
+			) : freeHourPaused ? (
+				// The free hour ran out: the work is kept, and it resumes once the
+				// organization has a plan. A failed wake, or another
+				// refusal, shows above it with its Retry. Facts only, no way to buy here (see plan.ts).
+				<InlineBanner tone="warning" icon="timer" title="Your free hour is used" body={FREE_HOUR_PAUSED_BODY} />
 			) : sessionNotice?.kind === "waking" && !composerShown ? (
 				<InlineBanner tone="muted" icon="busy" title="Waking up" body="Starting its sandbox so the agent can continue." />
 			) : sessionNotice?.kind === "paused" ? (
