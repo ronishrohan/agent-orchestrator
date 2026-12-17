@@ -4,7 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Alert, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import { isAppActive } from "../../lib/appStatePoll";
 import { buildReviewBlocks } from "../../../shared/review/review-comments";
-import { sessionTitle, type DashboardSession, type SessionPRSummary, type SessionReviews } from "../../lib/api";
+import { sessionTitle, type DashboardSession, type PRStateAction, type SessionPRSummary, type SessionReviews } from "../../lib/api";
 import { canRestore } from "../../lib/sessionStatus";
 import { AoError } from "../../../shared/telemetry/ao-error";
 import { RECONNECTING_ACTION_COPY, userFacingError } from "../../lib/connectionError";
@@ -16,8 +16,8 @@ import { ItemActionsMenu } from "../../lib/item-actions-menu";
 import type { ItemAction } from "../../lib/item-actions-menu.types";
 import { openGitHub } from "../../lib/openGitHub";
 import { useOpenPage } from "../../lib/pageNavigation";
-import { mergeReadiness, type MergeTone } from "../../lib/prMerge";
-import { prMergeKey, trackPRMerge, usePRMerge } from "../../lib/prMergeTracker";
+import { mergeReadiness } from "../../lib/prMerge";
+import { forgetPRMerge, prMergeKey, trackPRMerge, usePRMerge } from "../../lib/prMergeTracker";
 import { usePressFeedback } from "../../lib/pressFeedback";
 import { refreshControlColors } from "../../lib/refreshControlColors";
 import { useReviewBackend, type ReviewBackend } from "../../lib/reviewBackend";
@@ -27,6 +27,14 @@ import { reviewerStatusLine, reviewNowAction, reviewNowLabels } from "../../lib/
 import { ReviewReplyDock } from "../../lib/ReviewReplyDock";
 import { sentScope } from "../../lib/reviewSent";
 import { fileRoute } from "../../lib/files/navigation";
+import { SegmentedChoice } from "../../lib/files/SegmentedChoice";
+import { PRHeader } from "../../lib/PRHeader";
+import { useMergeMethod } from "../../lib/prMergeMethod";
+import { prNextStep } from "../../lib/prNextStep";
+import { PRNextStepDock } from "../../lib/PRNextStepDock";
+import { PROverview } from "../../lib/PROverview";
+import { prDetailsMessage, prDetailsState, prFileRoute, prFilesRoute, prMergeLine, prSectionLabel, type PRSection } from "../../lib/prPageView";
+import { useNoChecksClock } from "../../lib/useNoChecksClock";
 import { latestAutoReviewFailure, previousRouteIsWorker, pullRequestSummaryForURL, reviewerControls, reviewerDestination, reviewForPullRequest, workerRouteForSession } from "../../lib/reviewView";
 import { useCloud } from "../../lib/cloud/CloudProvider";
 import { isCloudHost } from "../../lib/cloud/mapping";
@@ -168,9 +176,9 @@ function ReviewDetailContent() {
 		return () => clearTimeout(timer);
 	}, [autoReviewFailureId, dismissedAutoFailureId]);
 	useLayoutEffect(() => navigation.setOptions({
-		title: review?.title || "Pull request",
+		title: review ? `PR #${review.prNumber}` : "Pull request",
 		headerTitleStyle: { color: t.textPrimary, fontFamily: "DMSans_600SemiBold", fontWeight: "600" },
-	}), [navigation, review?.title, t.textPrimary]);
+	}), [navigation, review?.prNumber, t.textPrimary]);
 	// Memoized: each new element re-registers the header's items, and the page
 	// re-renders on every poll while a review runs.
 	const reviewPRUrl = review?.prUrl;
@@ -195,7 +203,24 @@ function ReviewDetailContent() {
 	})[0] : undefined, [observedPR, reviewPRNumber, reviewPRUrl, reviewTitle, reviews, runs]);
 	// Stable, with the list above, so the Comments section skips the page's other renders.
 	const cloudHost = isCloudHost(currentHostId);
-	const viewInFile = useCallback((file: string, line?: number) => openPage(fileRoute(sessionId, file, routeHostId, undefined, line)), [openPage, routeHostId, sessionId]);
+	// A comment's file opens on the PR's diff against its base, as desktop's "View in diff".
+	const filesPRNumber = observedPR?.number;
+	const filesPRUrl = observedPR?.url;
+	const filesPRBranch = observedPR?.sourceBranch;
+	const viewInFile = useCallback((file: string, line?: number) => openPage(filesPRNumber !== undefined && filesPRUrl
+		? prFileRoute(sessionId, { number: filesPRNumber, url: filesPRUrl, sourceBranch: filesPRBranch ?? "" }, file, routeHostId, line)
+		: fileRoute(sessionId, file, routeHostId, undefined, line)), [filesPRBranch, filesPRNumber, filesPRUrl, openPage, routeHostId, sessionId]);
+	const [section, setSection] = useState<PRSection>("overview");
+	// What the PR's state was changed to here, shown at once until whoever reads the PR agrees.
+	const [shownState, setShownState] = useState<{ url: string; state: SessionPRSummary["state"] }>();
+	useEffect(() => {
+		if (!shownState) return;
+		if (observedPR?.url === shownState.url && observedPR.state === shownState.state) { setShownState(undefined); return; }
+		const timer = setTimeout(() => setShownState(undefined), 60_000);
+		return () => clearTimeout(timer);
+	}, [observedPR?.state, observedPR?.url, shownState]);
+	const now = useNoChecksClock(observedPR);
+	const [mergeMethod, setMergeMethod] = useMergeMethod(observedPR?.repo || undefined);
 	// The merge is kept for the app, not this page: one started here and still
 	// running, or finished, after a trip back to the list is shown on return.
 	const mergeKey = observedPR ? prMergeKey(currentHostId, observedPR.url) : undefined;
@@ -207,12 +232,20 @@ function ReviewDetailContent() {
 	// the merge at once and poll until it agrees; the tracker stops holding it
 	// after a minute.
 	const awaitingMerge = trackedMerge?.status === "merged" && observedPR?.state !== "merged";
+	// Joined the queue, and the read after it failed or doesn't list the queue
+	// yet: show the PR queued and read again until it does.
+	const awaitingQueue = trackedMerge?.status === "queued" && observedPR?.state === "open" && !observedPR.mergeQueue;
+	const queueSettled = trackedMerge?.status === "queued" && Boolean(observedPR) && !awaitingQueue;
 	useEffect(() => {
-		if (!awaitingMerge) return;
+		if (queueSettled && mergeKey) forgetPRMerge(mergeKey);
+	}, [mergeKey, queueSettled]);
+	const awaitingRead = awaitingMerge || awaitingQueue;
+	useEffect(() => {
+		if (!awaitingRead) return;
 		void load(true);
 		const timer = setInterval(() => { if (isAppActive()) void load(true); }, 2_000);
 		return () => clearInterval(timer);
-	}, [awaitingMerge, load]);
+	}, [awaitingRead, load]);
 	useEffect(() => {
 		if (review?.status !== "running" && !autoReviewEnabled) return;
 		const timer = setInterval(() => { if (isAppActive()) void load(true); }, 2_000);
@@ -326,8 +359,14 @@ function ReviewDetailContent() {
 	// conversations, opened while there is one.
 	const daemonControls = reviewerControls(data, review, sessionId);
 	const controls = isCloudHost(currentHostId) ? { open: daemonControls.open === "chat" ? "chat" as const : undefined, restore: false, stop: false } : daemonControls;
-	const pr = observedPR && awaitingMerge ? { ...observedPR, state: "merged" as const } : observedPR;
-	const merge = pr ? mergeReadiness(pr) : undefined;
+	const pr = observedPR && awaitingMerge ? { ...observedPR, state: "merged" as const }
+		: observedPR && awaitingQueue ? { ...observedPR, mergeQueue: QUEUE_JOINED }
+		: observedPR && shownState?.url === observedPR.url ? { ...observedPR, state: shownState.state }
+		: observedPR;
+	const merge = pr ? mergeReadiness(pr, now) : undefined;
+	// Only a machine's daemon merges with the method picked; Cloud squashes, and a queue picks its own.
+	const methodOffered = !cloudHost && Boolean(backend?.changeState) && !pr?.mergeQueueRequired;
+	const method = methodOffered ? mergeMethod : "squash";
 	const closedPR = pr?.state === "merged" || pr?.state === "closed";
 	// Kept with the merge, so a page opened after it failed still says why.
 	const mergeError = trackedMerge?.status === "failed" && pr ? userFacingError(trackedMerge.error, `Could not merge PR #${pr.number}.`) : "";
@@ -338,21 +377,82 @@ function ReviewDetailContent() {
 		const live = connection();
 		if (!live) return false;
 		setError("");
-		try { await trackPRMerge(mergeKey, () => live.merge(sessionId, pr)); }
-		catch { return false; }
+		let queued = false;
+		try { await trackPRMerge(mergeKey, async () => { queued = (await live.merge(sessionId, pr, { method })).queued; return { queued }; }); }
+		catch {
+			// Refused, most often because the head moved: read the PR again, so the
+			// next swipe is fenced to the commit the provider has now.
+			void load(true);
+			return false;
+		}
 		haptics.success();
+		// Joined the queue: read it again so the bar shows its place rather than a merge.
+		if (queued) await load(true);
 		// The board, and the PR list and worker rows drawn from it, show the merge now.
 		void refreshBoard().catch(() => {});
 		return true;
 	};
 	const confirmMerge = () => {
 		if (!pr || !merge?.canMerge || mutation || !connection()) return;
-		Alert.alert(`Merge PR #${pr.number}?`, `This will squash-merge PR #${pr.number} in the remote repository.`, [
+		const how = pr.mergeQueueRequired ? `This adds PR #${pr.number} to the merge queue.` : `This will ${method === "squash" ? "squash-merge" : method === "rebase" ? "rebase and merge" : "merge"} PR #${pr.number} in the remote repository.`;
+		Alert.alert(`Merge PR #${pr.number}?`, how, [
 			{ text: "Cancel", style: "cancel" },
 			{ text: "Merge", onPress: () => void runMerge() },
 		]);
 	};
 
+	const runStateAction = async (action: PRStateAction) => {
+		if (!pr || mutation) return;
+		const change = connection()?.changeState;
+		if (!change) return;
+		haptics.tap();
+		setMutation(`state:${action}`);
+		setError("");
+		try {
+			const confirmed = await change({ number: pr.number, url: pr.url }, action);
+			haptics.success();
+			const after = confirmed ?? STATE_AFTER[action];
+			if (after) setShownState({ url: pr.url, state: after });
+			await load(true);
+		} catch (value) {
+			setError(userFacingError(value, stateFailure(action, pr.number)));
+		} finally {
+			setMutation(undefined);
+		}
+	};
+	const changeState = (action: PRStateAction) => {
+		if (!pr || mutation) return;
+		if (action !== "close") { void runStateAction(action); return; }
+		Alert.alert(`Close PR #${pr.number}?`, `This closes PR #${pr.number} without merging it. You can reopen it later.`, [
+			{ text: "Cancel", style: "cancel" },
+			{ text: "Close pull request", style: "destructive", onPress: () => void runStateAction("close") },
+		]);
+	};
+	const removeFromQueue = async () => {
+		if (!pr || mutation) return;
+		const dequeue = connection()?.dequeue;
+		if (!dequeue) return;
+		haptics.tap();
+		setMutation("dequeue");
+		setError("");
+		try {
+			await dequeue({ number: pr.number, url: pr.url });
+			// Out of the queue: the join made here no longer stands for it.
+			if (mergeKey) forgetPRMerge(mergeKey);
+			await load(true);
+		} catch (value) {
+			setError(userFacingError(value, `Could not remove PR #${pr.number} from the merge queue.`));
+		} finally {
+			setMutation(undefined);
+		}
+	};
+	const canChangeState = Boolean(backend?.changeState) && !guest && !cloudHost;
+	const stateChanging = mutation?.startsWith("state:") ? mutation.slice("state:".length) as PRStateAction : undefined;
+	const step = pr && merge
+		? prNextStep({ pr, readiness: merge, replying: Boolean(replyTarget), guest, cloud: cloudHost || !backend?.changeState, merging })
+		: replyTarget ? { kind: "reply" as const } : { kind: "none" as const };
+	const details = pr ? prDetailsState(pr, { cloud: cloudHost }) : undefined;
+	const openFiles = pr && !cloudHost ? () => openPage(prFilesRoute(sessionId, pr, routeHostId)) : undefined;
 	const reviewerHarness = data.reviewerSurface?.harness || data.reviewerHarness || "";
 	// The reviewer session's controls, in one menu beside Review now.
 	const reviewerActions: ItemAction[] = [
@@ -367,96 +467,123 @@ function ReviewDetailContent() {
 		<View style={styles.screen}>
 		{headerItems}
 		<ScrollView style={styles.scroll} contentInsetAdjustmentBehavior="automatic" keyboardShouldPersistTaps="handled" contentContainerStyle={styles.content} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} {...refreshControlColors(t)} />}>
-			{/* Flat rows under section labels, like the worker board and project pages. */}
-			<ListSectionHeader label="Pull request" />
-			<View style={styles.row}>
-				<View style={styles.main}>
-					<View style={styles.eyebrow}>
-						<Feather name="git-pull-request" size={iconSize.sm} color={t.textSecondary} />
-						<Text style={styles.eyebrowText} numberOfLines={1}>PR #{review.prNumber}{pr?.targetBranch ? ` into ${pr.targetBranch}` : ""}</Text>
+			{pr ? <PRHeader pr={pr} now={now} canChangeState={canChangeState} changing={stateChanging} onStateAction={changeState} /> : <>
+				{/* The PR's summary hasn't been read: what the review knows of it. */}
+				<ListSectionHeader label="Pull request" />
+				<View style={styles.row}>
+					<View style={styles.main}>
+						<View style={styles.eyebrow}>
+							<Feather name="git-pull-request" size={iconSize.sm} color={t.textSecondary} />
+							<Text style={styles.eyebrowText} numberOfLines={1}>PR #{review.prNumber}</Text>
+						</View>
+						<Text style={styles.title} numberOfLines={2}>{review.title}</Text>
 					</View>
-					<Text style={styles.title} numberOfLines={2}>{review.title}</Text>
-					{merge ? <View style={styles.statusLine}>
-						<Dot color={toneColor(t, merge.tone)} size={6} />
-						<Text style={[styles.statusStrong, { color: toneColor(t, merge.tone) }]}>{merge.label}</Text>
-					</View> : null}
-					{merge?.reason ? <Text style={styles.detail}>{merge.reason}</Text> : null}
 				</View>
+			</>}
+			<View style={styles.segments}>
+				<SegmentedChoice<PRSection>
+					value={section}
+					options={[{ key: "overview", label: prSectionLabel("overview", 0) }, { key: "comments", label: prSectionLabel("comments", block?.openCount ?? 0) }]}
+					onChange={(next) => { haptics.select(); setSection(next); }}
+					accessibilityLabel="Pull request section"
+					testID="pr-section"
+				/>
 			</View>
+			{error ? <Text accessibilityRole="alert" style={[styles.note, styles.noteError]}>{error}</Text> : null}
 
+			{section === "overview" ? <>
+				{pr && details ? <PROverview pr={pr} details={details} mergeLine={merge ? prMergeLine(pr, merge) : undefined} onOpenFiles={openFiles} />
+					: <Text style={styles.note}>{prDetailsMessage.unavailable}</Text>}
 			{worker ? <>
 				<ListSectionHeader label="Worker" />
 				<WorkerRow worker={worker} restorable={!guest} restoring={mutation === "restoreWorker"} disabled={Boolean(mutation)} onOpen={openWorker} onRestore={() => void restoreWorker()} />
 				{workerError ? <Text accessibilityRole="alert" style={[styles.note, styles.noteError]}>{workerError}</Text> : null}
 			</> : null}
 
-			<ListSectionHeader label="Reviewer" />
-			{/* The row opens the reviewer; Review now and the menu are laid over its
-			    end rather than inside its Pressable, so a tap on them never also opens it.
-			    The verdict lives on the review in Comments, as on the desktop. */}
-			<View>
-			<Pressable accessibilityRole={controls.open ? "button" : undefined} accessibilityLabel={controls.open ? `Open reviewer ${controls.open}. ${status.label}` : undefined} disabled={!controls.open || Boolean(mutation)} onPress={openReviewer} android_ripple={rowFeedback.android_ripple} style={({ pressed }) => [styles.row, { paddingRight: trailingWidth === undefined ? OVERLAY_RESERVE : trailingWidth + OVERLAY_INSET + space.md }, pressed && rowFeedback.pressed]}>
-				<View style={styles.main}>
-					<View style={styles.eyebrow}>
-						{reviewerHarness ? <AgentLogo harness={reviewerHarness} size={iconSize.sm} /> : <AppSymbol name="account" size={iconSize.sm} />}
-						<Text style={styles.eyebrowText} numberOfLines={1}>Orchestrator reviewer</Text>
-					</View>
-					<Text style={styles.title} numberOfLines={1}>{reviewerName(reviewerHarness)}</Text>
-					{/* The label beside its dot, and the commit and time on a line of their own
-					    under it: beside Review now there is no room for both on one line. */}
-					<View accessibilityRole={status.kind === "working" ? "text" : undefined}>
-						<View style={styles.statusLine}>
-							<Dot color={statusColor} size={STATUS_DOT} breathing={status.kind === "working"} />
-							<Text style={[styles.statusStrong, styles.statusWrap, { color: status.kind === "quiet" ? t.textSecondary : statusColor }]} numberOfLines={1}>{status.label}</Text>
+			</> : <>
+				<ListSectionHeader label="Reviewer" />
+				{/* The row opens the reviewer; Review now and the menu are laid over its
+				    end rather than inside its Pressable, so a tap on them never also opens it.
+				    The verdict lives on the review in Comments, as on the desktop. */}
+				<View>
+				<Pressable accessibilityRole={controls.open ? "button" : undefined} accessibilityLabel={controls.open ? `Open reviewer ${controls.open}. ${status.label}` : undefined} disabled={!controls.open || Boolean(mutation)} onPress={openReviewer} android_ripple={rowFeedback.android_ripple} style={({ pressed }) => [styles.row, { paddingRight: trailingWidth === undefined ? OVERLAY_RESERVE : trailingWidth + OVERLAY_INSET + space.md }, pressed && rowFeedback.pressed]}>
+					<View style={styles.main}>
+						<View style={styles.eyebrow}>
+							{reviewerHarness ? <AgentLogo harness={reviewerHarness} size={iconSize.sm} /> : <AppSymbol name="account" size={iconSize.sm} />}
+							<Text style={styles.eyebrowText} numberOfLines={1}>Orchestrator reviewer</Text>
 						</View>
-						{status.facts.length ? <Text style={[styles.detail, styles.mono, styles.statusFacts]} numberOfLines={1}>{status.facts.join(" · ")}</Text> : null}
+						<Text style={styles.title} numberOfLines={1}>{reviewerName(reviewerHarness)}</Text>
+						{/* The label beside its dot, and the commit and time on a line of their own
+						    under it: beside Review now there is no room for both on one line. */}
+						<View accessibilityRole={status.kind === "working" ? "text" : undefined}>
+							<View style={styles.statusLine}>
+								<Dot color={statusColor} size={STATUS_DOT} breathing={status.kind === "working"} />
+								<Text style={[styles.statusStrong, styles.statusWrap, { color: status.kind === "quiet" ? t.textSecondary : statusColor }]} numberOfLines={1}>{status.label}</Text>
+							</View>
+							{status.facts.length ? <Text style={[styles.detail, styles.mono, styles.statusFacts]} numberOfLines={1}>{status.facts.join(" · ")}</Text> : null}
+						</View>
+					</View>
+				</Pressable>
+					<View style={styles.overlaySlot} pointerEvents="box-none">
+					<View style={styles.trailing} onLayout={(event) => setTrailingWidth(event.nativeEvent.layout.width)}>
+						{primaryAction !== "none" && !closedPR && !guest
+							? <ReviewActionButton label={reviewNowLabels[primaryAction]} icon={primaryAction === "stop" ? symbols.close : PLAY} tone={primaryAction === "stop" ? "destructive" : "filled"} busy={mutation === "review"} disabled={Boolean(mutation)} onPress={() => void runPrimaryAction()} />
+							: null}
+						<ItemActionsMenu accessibilityLabel="Reviewer session actions" actions={reviewerActions} loading={mutation === "kill" || mutation === "restore"} disabled={Boolean(mutation)} />
+					</View>
 					</View>
 				</View>
-			</Pressable>
-				<View style={styles.overlaySlot} pointerEvents="box-none">
-				<View style={styles.trailing} onLayout={(event) => setTrailingWidth(event.nativeEvent.layout.width)}>
-					{primaryAction !== "none" && !closedPR && !guest
-						? <ReviewActionButton label={reviewNowLabels[primaryAction]} icon={primaryAction === "stop" ? symbols.close : PLAY} tone={primaryAction === "stop" ? "destructive" : "filled"} busy={mutation === "review"} disabled={Boolean(mutation)} onPress={() => void runPrimaryAction()} />
-						: null}
-					<ItemActionsMenu accessibilityLabel="Reviewer session actions" actions={reviewerActions} loading={mutation === "kill" || mutation === "restore"} disabled={Boolean(mutation)} />
-				</View>
-				</View>
-			</View>
-			{closedNote ? <Text style={styles.note}>{closedNote}</Text> : null}
-			{controls.stop && autoReviewEnabled ? <Text style={styles.note}>Turn off automatic review before stopping its reviewer session.</Text> : null}
-			{data.reviewerSurface?.controllerError ? <Text accessibilityRole="alert" style={[styles.note, styles.noteError]}>{data.reviewerSurface.controllerError}</Text> : null}
-			{reviewNotice ? <View style={styles.inlineNote}><AppSymbol name="checkmark" size={iconSize.sm} color={t.green} /><Text style={[styles.inlineNoteText, { color: t.green }]}>{reviewNotice}</Text></View> : null}
-			{autoReviewFailure && autoReviewFailure.id !== dismissedAutoFailureId ? <View accessibilityRole="alert" style={styles.inlineNote}>
-				<AppSymbol name="error" size={iconSize.sm} color={t.red} />
-				<Text style={[styles.inlineNoteText, { color: t.red }]}><Text style={styles.inlineNoteStrong}>Automatic review failed. </Text>{autoReviewFailure.body.trim()}</Text>
-				<Pressable accessibilityRole="button" accessibilityLabel="Dismiss automatic review failure" android_ripple={dismissFeedback.android_ripple} onPress={() => setDismissedAutoFailureId(autoReviewFailure.id)} style={({ pressed }) => [styles.dismiss, pressed && dismissFeedback.pressed]}><AppSymbol name="close" size={iconSize.md} color={t.red} /></Pressable>
-			</View> : null}
-			{error || mergeError ? <Text accessibilityRole="alert" style={[styles.note, styles.noteError]}>{error || mergeError}</Text> : null}
-
+				{closedNote ? <Text style={styles.note}>{closedNote}</Text> : null}
+				{controls.stop && autoReviewEnabled ? <Text style={styles.note}>Turn off automatic review before stopping its reviewer session.</Text> : null}
+				{data.reviewerSurface?.controllerError ? <Text accessibilityRole="alert" style={[styles.note, styles.noteError]}>{data.reviewerSurface.controllerError}</Text> : null}
+				{reviewNotice ? <View style={styles.inlineNote}><AppSymbol name="checkmark" size={iconSize.sm} color={t.green} /><Text style={[styles.inlineNoteText, { color: t.green }]}>{reviewNotice}</Text></View> : null}
+				{autoReviewFailure && autoReviewFailure.id !== dismissedAutoFailureId ? <View accessibilityRole="alert" style={styles.inlineNote}>
+					<AppSymbol name="error" size={iconSize.sm} color={t.red} />
+					<Text style={[styles.inlineNoteText, { color: t.red }]}><Text style={styles.inlineNoteStrong}>Automatic review failed. </Text>{autoReviewFailure.body.trim()}</Text>
+					<Pressable accessibilityRole="button" accessibilityLabel="Dismiss automatic review failure" android_ripple={dismissFeedback.android_ripple} onPress={() => setDismissedAutoFailureId(autoReviewFailure.id)} style={({ pressed }) => [styles.dismiss, pressed && dismissFeedback.pressed]}><AppSymbol name="close" size={iconSize.md} color={t.red} /></Pressable>
+				</View> : null}
+			</>}
 			{/* On while the machine reconnects (backend null after an app switch), so
-			    its Open/Resolved choice and open rows survive; requests wait for it. */}
-			{block ? <ReviewCommentsSection
-				block={block}
-				backend={backend}
-				sessionId={sessionId}
-				sentScope={sentScope(hostKey, sessionId)}
-				runs={runs ?? NO_RUNS}
-				onChanged={reload}
-				onReply={setReplyTarget}
-				onViewInFile={cloudHost ? undefined : viewInFile}
-				readOnly={guest}
-			/> : null}
+			    its Open/Resolved choice and open rows survive; requests wait for it.
+			    Mounted, hidden, on the Overview too: it reads the PR's details there,
+			    and a send still going keeps its guard across a switch. */}
+			{block ? <View testID="pr-comments" style={section === "overview" ? styles.hidden : undefined}>
+				<ReviewCommentsSection
+					block={block}
+					backend={backend}
+					sessionId={sessionId}
+					sentScope={sentScope(hostKey, sessionId)}
+					runs={runs ?? NO_RUNS}
+					onChanged={reload}
+					onReply={setReplyTarget}
+					onViewInFile={cloudHost ? undefined : viewInFile}
+					readOnly={guest}
+				/>
+			</View> : null}
 		</ScrollView>
-		{/* The reply dock takes the bottom while it is open; otherwise the merge bar,
-		    docked within thumb reach like a checkout's slide-to-pay. It stays after
-		    the merge as a purple "Merged" bar rather than vanishing. */}
-		{replyTarget ? <ReviewReplyDock key={replyTarget.comment.key} target={replyTarget} bottomInset={insets.bottom} connected={Boolean(backend)} onSend={(body) => reply(replyTarget, body)} onClose={() => setReplyTarget(undefined)} />
-		: guest && pr && pr.state !== "merged" ? merge?.canMerge && backend?.requestMerge ? <View style={[styles.mergeFooter, styles.requestFooter, { paddingBottom: Math.max(insets.bottom, space.md) }]}>
+		{/* The reply box takes the bottom while it is open; a guest asks the owner
+		    to merge; otherwise the PR's next step, docked within thumb reach. */}
+		{step.kind === "reply" && replyTarget ? <ReviewReplyDock key={replyTarget.comment.key} target={replyTarget} bottomInset={insets.bottom} connected={Boolean(backend)} onSend={(body) => reply(replyTarget, body)} onClose={() => setReplyTarget(undefined)} />
+		: step.kind === "request" && pr ? merge?.canMerge && backend?.requestMerge ? <View style={[styles.mergeFooter, styles.requestFooter, { paddingBottom: Math.max(insets.bottom, space.md) }]}>
 			<RequestMerge backend={backend} sessionId={sessionId} pr={pr} refreshKey={refreshCount} />
 		</View> : null
-		: pr && (merge?.canMerge || merging || pr.state === "merged") ? <View style={[styles.mergeFooter, { paddingBottom: Math.max(insets.bottom, space.md) }]}>
-			<SwipeToMerge label={`Swipe to merge PR #${pr.number}`} busyLabel="Merging…" merged={pr.state === "merged"} mergedLabel={`Merged PR #${pr.number}`} busy={merging} disabled={Boolean(pageMutation)} onMerge={runMerge} onAccessibilityActivate={confirmMerge} />
-		</View> : null}
+		: pr && merge && step.kind !== "reply" && step.kind !== "request" && step.kind !== "none" ? <PRNextStepDock
+			step={step}
+			readiness={merge}
+			number={pr.number}
+			bottomInset={insets.bottom}
+			method={method}
+			onMethod={(next) => { haptics.select(); setMergeMethod(next); }}
+			merging={merging}
+			merged={pr.state === "merged"}
+			busy={stateChanging ? "state" : mutation === "dequeue" ? "dequeue" : undefined}
+			disabled={Boolean(pageMutation)}
+			error={mergeError || undefined}
+			onMerge={runMerge}
+			onAccessibilityMerge={confirmMerge}
+			onStateAction={(action) => void runStateAction(action)}
+			onDequeue={() => void removeFromQueue()}
+		/> : null}
 		</View>
 	);
 }
@@ -544,6 +671,25 @@ function RequestMerge({ backend, sessionId, pr, refreshKey }: { backend: ReviewB
 	</>;
 }
 
+/** A queue the PR joined from here, before the provider's read gives its place. */
+const QUEUE_JOINED = { state: "queued", position: 0 } as const;
+
+/**
+ * The state a change leaves the PR in, when the daemon's answer doesn't say,
+ * shown before the provider is read again. Not reopen: a closed draft reopens
+ * as a draft, so only the daemon's answer is shown for it.
+ */
+const STATE_AFTER: Partial<Record<PRStateAction, SessionPRSummary["state"]>> = { close: "closed", ready: "open", draft: "draft" };
+
+function stateFailure(action: PRStateAction, number: number): string {
+	switch (action) {
+		case "ready": return `Could not mark PR #${number} ready for review.`;
+		case "draft": return `Could not convert PR #${number} to a draft.`;
+		case "close": return `Could not close PR #${number}.`;
+		default: return `Could not reopen PR #${number}.`;
+	}
+}
+
 // The review row's run glyph, in each platform's set.
 const PLAY = { ios: "play.fill", android: "play_arrow" } as const;
 
@@ -566,24 +712,16 @@ function capitalize(value: string): string {
 	return value ? value[0].toUpperCase() + value.slice(1) : value;
 }
 
-function toneColor(t: Theme, tone: MergeTone, tint = false): string {
-	switch (tone) {
-		case "green": return tint ? t.tintGreen : t.green;
-		case "purple": return tint ? t.tintPurple : t.purple;
-		case "amber": return tint ? t.tintAmber : t.amber;
-		case "red": return tint ? t.tintRed : t.red;
-		default: return tint ? t.bgSubtle : t.textSecondary;
-	}
-}
-
 const makeStyles = (t: Theme) => StyleSheet.create({
 	screen: { flex: 1, backgroundColor: t.bgBase },
 	scroll: { flex: 1 },
 	content: { paddingBottom: space.huge },
+	hidden: { display: "none" },
 	center: { flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: t.bgBase },
 	// A worker row's metrics: eyebrow, title, status line, divider underneath.
 	row: { minHeight: 76, flexDirection: "row", alignItems: "center", gap: space.md, paddingHorizontal: space.lg, paddingVertical: space.sm, borderBottomWidth: rowDividerWidth, borderBottomColor: t.borderSubtle, backgroundColor: t.bgBase },
 	requestFooter: { alignItems: "center", gap: space.sm },
+	segments: { paddingHorizontal: space.lg, paddingBottom: space.sm },
 	mergeFooter: { paddingHorizontal: space.lg, paddingTop: space.md, backgroundColor: t.bgBase, borderTopWidth: rowDividerWidth, borderTopColor: t.borderDefault },
 	overlaySlot: { position: "absolute", right: OVERLAY_INSET, top: 0, bottom: 0, justifyContent: "center" },
 	main: { flex: 1, minWidth: 0, gap: space.hair },
